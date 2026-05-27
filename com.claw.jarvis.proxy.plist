@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+        com.claw.jarvis.proxy — Anthropic API Proxy LaunchDaemon
+        =========================================================
+        Place at: /Library/LaunchDaemons/com.claw.jarvis.proxy.plist
+        Owner:    root:wheel
+        Mode:     644
+
+        This is a LaunchDaemon (system-wide), not a LaunchAgent — it must
+        come up at boot, before any user logs in. It drops privileges to
+        the 'anthony' user via UserName/GroupName so the Python process
+        does NOT run as root.
+
+        Install:
+            sudo cp com.claw.jarvis.proxy.plist /Library/LaunchDaemons/
+            sudo chown root:wheel /Library/LaunchDaemons/com.claw.jarvis.proxy.plist
+            sudo chmod 644 /Library/LaunchDaemons/com.claw.jarvis.proxy.plist
+            sudo launchctl bootstrap system /Library/LaunchDaemons/com.claw.jarvis.proxy.plist
+
+        Restart:
+            sudo launchctl kickstart -k system/com.claw.jarvis.proxy
+
+        Stop:
+            sudo launchctl bootout system/com.claw.jarvis.proxy
+
+        Logs:
+            tail -f /Users/anthony/OpenClaw/jarvis/logs/proxy.out.log
+            tail -f /Users/anthony/OpenClaw/jarvis/logs/proxy.err.log
+
+        Validate:
+            plutil -lint com.claw.jarvis.proxy.plist
+
+        Why NOT put env vars here?
+        Plist files in /Library/LaunchDaemons are world-readable. The
+        ANTHROPIC_API_KEY belongs in ~/OpenClaw/jarvis/.env (chmod 600),
+        loaded by proxy-run.sh at startup. The plist only sets PATH/HOME.
+    -->
+
+    <key>Label</key>
+    <string>com.claw.jarvis.proxy</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/anthony/OpenClaw/jarvis/proxy-run.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/anthony/OpenClaw/jarvis</string>
+
+    <key>UserName</key>
+    <string>anthony</string>
+
+    <key>GroupName</key>
+    <string>staff</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>/Users/anthony</string>
+        <key>JARVIS_HOME</key>
+        <string>/Users/anthony/OpenClaw/jarvis</string>
+    </dict>
+
+    <!-- Start at boot and respawn on crash -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <!-- Restart only on non-zero exit; clean shutdown stays stopped. -->
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+
+    <!-- Throttle: don't respawn faster than once every 10 seconds -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <!-- File descriptor limit — proxy is light, 1024 is plenty -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>1024</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/anthony/OpenClaw/jarvis/logs/proxy.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/anthony/OpenClaw/jarvis/logs/proxy.err.log</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>LowPriorityIO</key>
+    <false/>
+
+    <key>Nice</key>
+    <integer>0</integer>
+</dict>
+</plist>
