@@ -25,6 +25,8 @@ Run:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import socket
@@ -103,8 +105,8 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def start_proxy(env_overrides: dict) -> "proxy_module_handle":
-    """Reload proxy module with given env, start server in a thread."""
+def load_proxy(env_overrides: dict):
+    """Reload proxy module so module-level config picks up the given env."""
     # Clean & set env
     keys = [
         "ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL",
@@ -119,6 +121,12 @@ def start_proxy(env_overrides: dict) -> "proxy_module_handle":
     # Force re-import so module-level config picks up the new env
     if "proxy" in sys.modules: del sys.modules["proxy"]
     import proxy   # noqa: WPS433
+    return proxy
+
+
+def start_proxy(env_overrides: dict) -> "proxy_module_handle":
+    """Reload proxy module with given env, start server in a thread."""
+    proxy = load_proxy(env_overrides)
 
     # Start without TLS — bypasses cert requirement for tests
     srv = ThreadingHTTPServer((proxy.PROXY_HOST, proxy.PROXY_PORT), proxy.ProxyHandler)
@@ -311,15 +319,59 @@ class ProxyTestCase(unittest.TestCase):
             body=b'{"x":1}')
         self.assertEqual(status, 403)
 
-    def test_no_origin_header_allowed_when_strict(self):
-        # CLI tools / curl have no Origin — current contract allows them through.
-        # If you want to lock this down, set a JARVIS_AUTH_TOKEN.
+    # ── Fail closed without a token: Origin must be explicitly allowlisted ──
+    def test_no_origin_rejected_without_token(self):
+        # curl / scripts send no Origin; without a token they must not reach
+        # upstream with the server-side key.
         self.boot()
-        status, _, _ = http_request(
+        status, body, _ = http_request(
             "POST", self.proxy_url + "/v1/messages",
             headers={"Content-Type": "application/json"},
             body=b'{"x":1}')
+        self.assertEqual(status, 403)
+        self.assertIn(b"forbidden_origin", body)
+        self.assertEqual(self.mock.captured, [])
+
+    def test_client_x_api_key_without_origin_does_not_reach_upstream(self):
+        self.boot()
+        status, _, _ = http_request(
+            "POST", self.proxy_url + "/v1/messages",
+            headers={"Content-Type": "application/json",
+                     "x-api-key": "sk-ant-CLIENT-KEY-DO-NOT-USE"},
+            body=b'{"x":1}')
+        self.assertEqual(status, 403)
+        self.assertEqual(self.mock.captured, [])
+
+    def test_no_origin_allowed_with_valid_token(self):
+        self.boot(JARVIS_AUTH_TOKEN="topsecret-shhh")
+        status, _, _ = http_request(
+            "POST", self.proxy_url + "/v1/messages",
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer topsecret-shhh"},
+            body=b'{"x":1}')
         self.assertEqual(status, 200)
+        self.assertEqual(len(self.mock.captured), 1)
+
+    def test_wildcard_origins_without_token_rejects_post(self):
+        self.boot(JARVIS_ALLOWED_ORIGINS="*")
+        for headers in ({"Origin": "https://anything.example"}, {"Origin": "*"}, {}):
+            status, _, _ = http_request(
+                "POST", self.proxy_url + "/v1/messages",
+                headers={"Content-Type": "application/json", **headers},
+                body=b'{"x":1}')
+            self.assertEqual(status, 403, headers)
+        self.assertEqual(self.mock.captured, [])
+
+    def test_wildcard_origins_with_token_allows_post(self):
+        self.boot(JARVIS_ALLOWED_ORIGINS="*", JARVIS_AUTH_TOKEN="topsecret-shhh")
+        status, _, headers = http_request(
+            "POST", self.proxy_url + "/v1/messages",
+            headers={"Origin": "https://anything.example",
+                     "Content-Type": "application/json",
+                     "Authorization": "Bearer topsecret-shhh"},
+            body=b'{"x":1}')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["access-control-allow-origin"], "https://anything.example")
 
     # ── Payload size cap ─────────────────────────────────────
     def test_payload_too_large_is_413(self):
@@ -397,6 +449,44 @@ class ProxyTestCase(unittest.TestCase):
         self.assertFalse(mod._ct_eq("abc", "abd"))
         self.assertFalse(mod._ct_eq("abc", "abcd"))
         self.assertFalse(mod._ct_eq("", "a"))
+
+
+class PreflightTestCase(unittest.TestCase):
+    BASE_ENV = {"ANTHROPIC_API_KEY": "sk-ant-server-key-xyz"}
+
+    def preflight(self, **extra):
+        mod = load_proxy({**self.BASE_ENV, **extra})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                mod.preflight_checks()
+                code = 0
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue()
+
+    def test_refuses_wildcard_without_token_on_public_host(self):
+        for host in ("0.0.0.0", "192.168.1.20"):
+            code, out = self.preflight(JARVIS_PROXY_HOST=host, JARVIS_ALLOWED_ORIGINS="*")
+            self.assertEqual(code, 2, host)
+            self.assertIn("open relay", out)
+
+    def test_refuses_default_config_without_token(self):
+        # Defaults are host 0.0.0.0 and origins '*'.
+        code, out = self.preflight()
+        self.assertEqual(code, 2)
+        self.assertIn("open relay", out)
+
+    def test_allows_wildcard_with_token(self):
+        code, _ = self.preflight(JARVIS_ALLOWED_ORIGINS="*", JARVIS_AUTH_TOKEN="t")
+        self.assertEqual(code, 0)
+
+    def test_allows_wildcard_on_loopback(self):
+        code, _ = self.preflight(JARVIS_PROXY_HOST="127.0.0.1", JARVIS_ALLOWED_ORIGINS="*")
+        self.assertEqual(code, 0)
+
+    def test_allows_explicit_origins_without_token(self):
+        code, _ = self.preflight(JARVIS_ALLOWED_ORIGINS="https://jarvis.vercel.app")
+        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":
