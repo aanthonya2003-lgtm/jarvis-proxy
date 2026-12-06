@@ -32,7 +32,7 @@ Structured JSON logging. Constant-time bearer-token comparison.
 | `com.claw.jarvis.proxy.plist` | macOS LaunchDaemon. Runs at boot as user `anthony`. |
 | `.env.example` | Template for the live `.env`. |
 | `generate-cert.sh` | One-line openssl helper for self-signed TLS certs. |
-| `tests/test_proxy.py` | 20-case unittest suite against a mock upstream. |
+| `tests/test_proxy.py` | 29-case unittest suite against a mock upstream. |
 
 ## Install on the Mac
 
@@ -107,9 +107,14 @@ If you set `JARVIS_AUTH_TOKEN`, the HUD also needs to send:
 ```
 
 — but unless you bake the token into the HTML (and lose its secrecy),
-this is only useful if the HUD has its own auth flow. For a Vercel HUD
-served on a single origin you control, the CORS allowlist is your
-real defence.
+this is only useful if the HUD has its own auth flow.
+
+Without a token the proxy fails closed: `POST /v1/messages` needs an
+`Origin` that is listed by name in `JARVIS_ALLOWED_ORIGINS` (a missing
+`Origin`, or one matched only by `*`, gets `403`), and `--check` / startup
+refuse `JARVIS_ALLOWED_ORIGINS=*` on a non-loopback host. Non-browser
+clients can still forge `Origin`, so set `JARVIS_AUTH_TOKEN` for real
+authentication.
 
 ## CLI reference
 
@@ -129,7 +134,7 @@ python3 proxy.py --version  # print version, exit
 | `JARVIS_PROXY_PORT` | `8443` | Listen port. |
 | `JARVIS_PROXY_CERT` | _(unset)_ | TLS cert path. Without it, server runs HTTP. |
 | `JARVIS_PROXY_KEY`  | _(unset)_ | TLS key path. |
-| `JARVIS_ALLOWED_ORIGINS` | `*` | CORS allowlist (comma-separated). `*` triggers warning. |
+| `JARVIS_ALLOWED_ORIGINS` | `*` | CORS allowlist (comma-separated). `*` needs `JARVIS_AUTH_TOKEN` or a loopback host. |
 | `JARVIS_AUTH_TOKEN` | _(unset)_ | Optional shared secret; if set, `Authorization: Bearer <token>` required. |
 | `JARVIS_MAX_BODY_BYTES` | `10485760` | 10 MiB payload cap. |
 | `JARVIS_UPSTREAM_TIMEOUT` | `120` | Upstream timeout (seconds). |
@@ -150,6 +155,8 @@ python3 proxy.py --version  # print version, exit
 | Client-supplied `x-api-key` is stripped, never forwarded | `test_client_x_api_key_is_stripped_and_server_key_is_injected` |
 | Server-side key is the one Anthropic actually receives | same test, inspects mock upstream's captured headers |
 | Origin allowlist enforced on both OPTIONS and POST | `test_cors_preflight_rejects_unlisted_origin`, `test_origin_rejected_on_post` |
+| Without a token, missing / wildcard-only Origin is rejected before upstream | `test_no_origin_rejected_without_token`, `test_wildcard_origins_without_token_rejects_post` |
+| Startup refuses `*` origins + no token on a non-loopback host | `test_refuses_wildcard_without_token_on_public_host`, `test_refuses_default_config_without_token` |
 | Bearer token (if configured) uses constant-time compare | `test_constant_time_eq`, `test_auth_token_constant_time_compare_rejects_wrong` |
 | Payload size cap returns 413 | `test_payload_too_large_is_413` |
 | Bad JSON returns 400 (doesn't reach upstream) | `test_invalid_json_returns_400` |
@@ -161,7 +168,7 @@ Run them yourself:
 
 ```bash
 cd ~/OpenClaw/jarvis
-python3 -m unittest tests.test_proxy -v       # expect: 20 OK
+python3 -m unittest tests.test_proxy -v       # expect: 29 OK
 ```
 
 ## Logs

@@ -20,7 +20,9 @@ SECURITY
 - Optional shared-secret bearer token (JARVIS_AUTH_TOKEN). If set, requests
   without matching `Authorization: Bearer <token>` are rejected 401.
 - CORS allowlist (JARVIS_ALLOWED_ORIGINS, comma-separated).
-  Default '*' triggers a startup warning.
+  Without JARVIS_AUTH_TOKEN, POST /v1/messages requires an Origin that is
+  explicitly allowlisted ('*' and a missing Origin are rejected), and the
+  proxy refuses to start with '*' on a non-loopback host.
 - Payload cap (default 10 MiB) — prevents memory blow-up.
 - Request logs to stdout as JSON-per-line. Bodies are NEVER logged.
 
@@ -175,6 +177,13 @@ def resolve_origin(request_origin: Optional[str]) -> Optional[str]:
         return None
     return request_origin if request_origin in ALLOWED_ORIGINS else None
 
+def origin_explicitly_allowed(request_origin: Optional[str]) -> bool:
+    """True only for an Origin listed by name — never via '*' or when absent."""
+    return bool(request_origin) and request_origin != "*" and \
+        request_origin in ALLOWED_ORIGINS
+
+LOOPBACK_HOSTS = frozenset(["127.0.0.1", "localhost", "::1"])
+
 # ──────────────────────────────────────────────────────────────────────
 # HANDLER
 # ──────────────────────────────────────────────────────────────────────
@@ -264,6 +273,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._send_json(401, {"error": {"type": "unauthorized",
                                                 "message": "invalid bearer token"}}, allowed)
                 return
+        elif not origin_explicitly_allowed(origin):
+            # No shared secret configured: an allowlisted Origin is the only
+            # gate, so fail closed when it is missing or matched only by '*'.
+            STATS.bump(ok=False)
+            log_event("request.rejected", reason="origin_required", origin=origin,
+                      request_id=request_id, path=self.path)
+            self._send_json(403, {"error": {"type": "forbidden_origin",
+                                            "message": "allowlisted Origin or bearer token required"}},
+                            allowed)
+            return
 
         # Route
         if self.path != "/v1/messages":
@@ -423,6 +442,10 @@ def preflight_checks() -> None:
         problems.append(f"TLS cert not found: {TLS_CERT}")
     if TLS_KEY and not os.path.isfile(TLS_KEY):
         problems.append(f"TLS key  not found: {TLS_KEY}")
+    if "*" in ALLOWED_ORIGINS and not AUTH_TOKEN and PROXY_HOST not in LOOPBACK_HOSTS:
+        problems.append("JARVIS_ALLOWED_ORIGINS='*' without JARVIS_AUTH_TOKEN on a "
+                        f"non-loopback host ({PROXY_HOST}) is an open relay for "
+                        "ANTHROPIC_API_KEY — set explicit origins or a token")
     if problems:
         for p in problems: log_event("config.error", problem=p)
         sys.exit(2)
